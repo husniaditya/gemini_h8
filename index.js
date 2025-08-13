@@ -1,11 +1,3 @@
-// npm init -y
-// npm install express dotenv multer @google/genai
-
-
-
-// ISI .env
-//GEMINI_API_KEY=
-
 
 const express = require('express');
 const dotenv = require('dotenv');
