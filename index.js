@@ -59,6 +59,27 @@ async function generate(contents, generationConfig, safetySettings) {
     });
 }
 
+// Parse `context` sent from frontend. `context` may be a JSON string (from multipart
+// forms) or an actual array (from application/json). Normalize to an array of
+// { role, content } objects. Then convert to Gemini "contents" shape where each
+// content item is { role, parts: [{ text: ... }] }.
+function buildContentsFromContext(maybeContext) {
+    if (!maybeContext) return [];
+    let ctx = maybeContext;
+    if (typeof ctx === 'string') {
+        try { ctx = JSON.parse(ctx); } catch (e) { ctx = null; }
+    }
+    if (!Array.isArray(ctx)) return [];
+    const contents = [];
+    for (const item of ctx) {
+        if (!item || typeof item.content !== 'string') continue;
+        // Map frontend role 'bot' to Gemini 'assistant'
+        const role = (item.role === 'bot') ? 'assistant' : item.role || 'user';
+        contents.push({ role, parts: [{ text: item.content }] });
+    }
+    return contents;
+}
+
 const upload = multer({ dest: 'uploads/'})
 
 // Text generation (JSON)
@@ -68,7 +89,9 @@ app.post('/generate-text', require('multer')().none(), async (req, res) => {
     if (!prompt) return res.status(400).json({ error: 'prompt is required' });
     try {
         const generationConfig = buildGenerationConfig(req.body);
-        const contents = [ { role: 'user', parts: [{ text: prompt }] } ];
+    // Respect conversation context from client (if provided)
+    const prior = buildContentsFromContext(req.body.context);
+    const contents = prior.concat([{ role: 'user', parts: [{ text: prompt }] }]);
         const response = await generate(contents, generationConfig, DEFAULT_SAFETY);
         const text = extractText(response);
         res.json({ text, usage: response?.usageMetadata, generationConfig });
@@ -92,7 +115,8 @@ app.post('/generate-image', upload.single('image'), async (req, res) => {
     const image = imageToGenerativePart(req.file.path, req.file.mimetype || 'image/png');
     try {
         const generationConfig = buildGenerationConfig(req.body);
-        const contents = [ { role: 'user', parts: [{ text: prompt }, image] } ];
+        const prior = buildContentsFromContext(req.body.context);
+        const contents = prior.concat([{ role: 'user', parts: [{ text: prompt }, image] }]);
         const response = await generate(contents, generationConfig, DEFAULT_SAFETY);
         const text = extractText(response);
         res.json({ text, usage: response?.usageMetadata, generationConfig });
@@ -111,8 +135,9 @@ app.post('/generate-audio', upload.single('audio'), async (req, res) => {
     const audioPart = { inlineData: { data: audioBuffer.toString('base64'), mimeType: req.file.mimetype } };
     try {
         const generationConfig = buildGenerationConfig(req.body);
-        const contents = [ { role: 'user', parts: [{ text: prompt }, audioPart] } ];
-        const response = await generate(contents, generationConfig, DEFAULT_SAFETY);
+    const prior = buildContentsFromContext(req.body.context);
+    const contents = prior.concat([{ role: 'user', parts: [{ text: prompt }, audioPart] }]);
+    const response = await generate(contents, generationConfig, DEFAULT_SAFETY);
         const text = extractText(response);
         res.json({ text, usage: response?.usageMetadata, generationConfig });
     } catch (error) {
@@ -130,8 +155,9 @@ app.post('/generate-document', upload.single('document'), async (req, res) => {
     const documentPart = { inlineData: { data: buffer.toString('base64'), mimeType: req.file.mimetype } };
     try {
         const generationConfig = buildGenerationConfig(req.body);
-        const contents = [ { role: 'user', parts: [{ text: prompt }, documentPart] } ];
-        const response = await generate(contents, generationConfig, DEFAULT_SAFETY);
+    const prior = buildContentsFromContext(req.body.context);
+    const contents = prior.concat([{ role: 'user', parts: [{ text: prompt }, documentPart] }]);
+    const response = await generate(contents, generationConfig, DEFAULT_SAFETY);
         const text = extractText(response);
         res.json({ text, usage: response?.usageMetadata, generationConfig });
     } catch (error) {

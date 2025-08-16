@@ -47,6 +47,17 @@ fileInput.addEventListener('change', () => {
 // Plus button opens file picker
 plusBtn.addEventListener('click', () => fileInput.click());
 
+// Render text into an element, preserving newlines as <br> elements
+function renderTextWithBreaks(el, text) {
+  el.innerHTML = '';
+  if (!text && text !== 0) return;
+  const parts = String(text).split('\n');
+  for (let i = 0; i < parts.length; i++) {
+    el.appendChild(document.createTextNode(parts[i]));
+    if (i < parts.length - 1) el.appendChild(document.createElement('br'));
+  }
+}
+
 form.addEventListener('submit', async function (e) {
   e.preventDefault();
 
@@ -111,6 +122,16 @@ form.addEventListener('submit', async function (e) {
         method: 'POST',
         body: formData
       });
+      if (!res.ok) {
+        // try to extract error body
+        let body = null;
+        try { body = await res.json(); } catch (_) { try { body = await res.text(); } catch (_) { body = null; } }
+        const rawMsg = (typeof body === 'string') ? body : parseErrorMessage(body) || JSON.stringify(body);
+        removeThinkingIfPresent();
+        if (requestAborted) return;
+        showBotError(rawMsg);
+        return;
+      }
       data = await res.json();
     } else {
       res = await fetch('/generate-text', {
@@ -118,6 +139,15 @@ form.addEventListener('submit', async function (e) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt: userMessage, context })
       });
+      if (!res.ok) {
+        let body = null;
+        try { body = await res.json(); } catch (_) { try { body = await res.text(); } catch (_) { body = null; } }
+        const rawMsg = (typeof body === 'string') ? body : parseErrorMessage(body) || JSON.stringify(body);
+        removeThinkingIfPresent();
+        if (requestAborted) return;
+        showBotError(rawMsg);
+        return;
+      }
       data = await res.json();
     }
     // Remove the 'thinking...' message ONLY if it's still present
@@ -147,9 +177,9 @@ form.addEventListener('submit', async function (e) {
 function appendMessage(sender, text, isThinking) {
   const msg = document.createElement('div');
   msg.classList.add('message', sender);
-  chatBox.appendChild(msg);
-  chatBox.scrollTop = chatBox.scrollHeight;
   if (sender === 'bot' && !isThinking) {
+    chatBox.appendChild(msg);
+    chatBox.scrollTop = chatBox.scrollHeight;
     typingInProgress = true;
     stopTyping = false;
     sendBtn.textContent = 'Stop';
@@ -159,41 +189,97 @@ function appendMessage(sender, text, isThinking) {
       sendBtn.textContent = 'Send';
       sendBtn.disabled = false;
     });
-  } else if (sender === 'bot' && isThinking) {
-    msg.textContent = text;
   } else {
-    msg.textContent = text;
+    // thinking or user message: show immediately (preserve newlines)
+    renderTextWithBreaks(msg, text);
+    chatBox.appendChild(msg);
+    chatBox.scrollTop = chatBox.scrollHeight;
   }
 }
 
 function showInterruptedMessage() {
-  // Remove 'Gemini is thinking...' if present
-  const botMsgs = chatBox.querySelectorAll('.message.bot');
-  if (botMsgs.length) {
-    const lastMsg = botMsgs[botMsgs.length-1];
-    if (lastMsg.textContent === 'Gemini is thinking...') {
-      lastMsg.remove();
-    }
-  }
-  // Prevent duplicate interrupted messages
-  const lastMsg = chatBox.lastElementChild;
-  if (lastMsg && lastMsg.classList.contains('bot') && lastMsg.textContent === 'Response has been interrupted.') return;
-  const stoppedMsg = document.createElement('div');
-  stoppedMsg.classList.add('message', 'bot');
-  stoppedMsg.textContent = 'Response has been interrupted.';
-  chatBox.appendChild(stoppedMsg);
+  const msg = document.createElement('div');
+  msg.classList.add('message', 'bot');
+  renderTextWithBreaks(msg, 'Response has been interrupted.');
+  chatBox.appendChild(msg);
   chatBox.scrollTop = chatBox.scrollHeight;
 }
 
 function typeMessage(container, text, onDone) {
-  // Preserve paragraph breaks and spacing
-  const html = text.replace(/\n{2,}/g, '<br><br>').replace(/\n/g, '<br>');
-  const words = html.split(/(\s+)/); // Split by whitespace, keep spaces
-  let i = 0;
+  // DOM-based tokenizer and renderer: create pieces (text or link) and insert
+  // them using DOM nodes so we never inject raw HTML attributes.
+  function createPieces(raw) {
+    if (!raw) return [];
+    let s = String(raw);
+    // Remove any existing anchor tags but keep inner text
+    s = s.replace(/<a\b[^>]*>([\s\S]*?)<\/a>/gi, '$1');
+    // Replace stray href="..." occurrences with the URL
+    s = s.replace(/href=["']([^"']+)["']/gi, '$1');
+    // Remove other common attribute fragments
+    s = s.replace(/\b(target|rel)=["'][^"']*["']/gi, '');
+
+    const links = [];
+    // Extract markdown links first
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/gi, (m, label, url) => {
+      const idx = links.length;
+      links.push({ label, url });
+      return `\u0000LINK${idx}\u0000`;
+    });
+
+    const rawTokens = s.split(/(\s+|\u0000LINK\d+\u0000)/g).filter(Boolean);
+    const pieces = [];
+    const urlRegexLocal = /^(?:https?:\/\/|www\.)[\w\-@:%_\+.~#?&//=;:,]+$/i;
+    for (const t of rawTokens) {
+      const mdMatch = t.match(/^\u0000LINK(\d+)\u0000$/);
+      if (mdMatch) {
+        const id = Number(mdMatch[1]);
+        const { label, url } = links[id];
+        pieces.push({ type: 'link', text: label, href: url });
+        continue;
+      }
+      if (/^\s+$/.test(t)) {
+        pieces.push({ type: 'text', text: t });
+        continue;
+      }
+      if (urlRegexLocal.test(t)) {
+        let href = t;
+        if (href.toLowerCase().startsWith('www.')) href = 'http://' + href;
+        pieces.push({ type: 'link', text: t, href });
+      } else {
+        pieces.push({ type: 'text', text: t });
+      }
+    }
+    return pieces;
+  }
+
+  const pieces = createPieces(text);
   container.innerHTML = '';
-  function typeNext() {
+  let p = 0;
+
+  function appendTextFragment(str) {
+      // Preserve newline characters within a fragment
+      if (String(str).includes('\n')) {
+        const parts = String(str).split('\n');
+        for (let i = 0; i < parts.length; i++) {
+          container.appendChild(document.createTextNode(parts[i]));
+          if (i < parts.length - 1) container.appendChild(document.createElement('br'));
+        }
+      } else {
+        container.appendChild(document.createTextNode(str));
+      }
+  }
+
+  function appendLink(href, label) {
+    const a = document.createElement('a');
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = label;
+    container.appendChild(a);
+  }
+
+  function typeNextPiece() {
     if (stopTyping) {
-      // Stop typing, leave message as is
       typingInProgress = false;
       sendBtn.textContent = 'Send';
       sendBtn.disabled = false;
@@ -203,15 +289,106 @@ function typeMessage(container, text, onDone) {
       if (typeof onDone === 'function') onDone();
       return;
     }
-    if (i < words.length) {
-      container.innerHTML += words[i];
-      i++;
-      chatBox.scrollTop = chatBox.scrollHeight;
-      typingTimeout = setTimeout(typeNext, words[i-1].trim() === '' ? 0 : 60);
-    } else if (typeof onDone === 'function') {
+    if (p >= pieces.length) {
       typingTimeout = null;
-      onDone();
+      if (typeof onDone === 'function') onDone();
+      return;
+    }
+
+    const piece = pieces[p++];
+    if (piece.type === 'link') {
+      appendLink(piece.href, piece.text);
+      chatBox.scrollTop = chatBox.scrollHeight;
+      typingTimeout = setTimeout(typeNextPiece, 80);
+      return;
+    }
+
+    const parts = piece.text.split(/(\s+)/g).filter(Boolean);
+    let j = 0;
+    function typeWord() {
+      if (stopTyping) {
+        typingInProgress = false;
+        sendBtn.textContent = 'Send';
+        sendBtn.disabled = false;
+        stopTyping = false;
+        typingTimeout = null;
+        showInterruptedMessage();
+        if (typeof onDone === 'function') onDone();
+        return;
+      }
+      if (j < parts.length) {
+        appendTextFragment(parts[j]);
+        j++;
+        chatBox.scrollTop = chatBox.scrollHeight;
+        typingTimeout = setTimeout(typeWord, parts[j-1].trim() === '' ? 0 : 25);
+      } else {
+        typingTimeout = setTimeout(typeNextPiece, 0);
+      }
+    }
+    typeWord();
+  }
+
+  typeNextPiece();
+}
+
+// Parse nested error bodies from the API into a friendly message
+function parseErrorMessage(errBody) {
+  if (!errBody) return null;
+  if (typeof errBody === 'object') {
+    if (errBody.error && typeof errBody.error === 'object') {
+      return errBody.error.message || errBody.error.message?.toString() || null;
+    }
+    if (errBody.message) return errBody.message;
+    if (errBody.error?.message) return errBody.error.message;
+  }
+  try { return JSON.stringify(errBody); } catch (_) { return String(errBody); }
+}
+
+// Helper: remove the 'thinking' message if still present and reset UI state
+function removeThinkingIfPresent() {
+  const botMsgs = chatBox.querySelectorAll('.message.bot');
+  if (botMsgs.length) {
+    const lastMsg = botMsgs[botMsgs.length-1];
+    if (lastMsg.textContent === 'Gemini is thinking...') {
+      lastMsg.remove();
     }
   }
-  typeNext();
+  typingInProgress = false;
+  stopTyping = false;
+  if (typingTimeout) {
+    clearTimeout(typingTimeout);
+    typingTimeout = null;
+  }
+  sendBtn.textContent = 'Send';
+  sendBtn.disabled = false;
+}
+
+// Helper: show an immediate bot error (no typing effect)
+function showBotError(msg) {
+  const friendly = formatFriendlyError(msg);
+  const errMsg = document.createElement('div');
+  errMsg.classList.add('message', 'bot');
+  renderTextWithBreaks(errMsg, `Error: ${friendly}`);
+  chatBox.appendChild(errMsg);
+  chatBox.scrollTop = chatBox.scrollHeight;
+}
+
+// Convert raw API error text into a short, friendly message
+function formatFriendlyError(raw) {
+  if (!raw) return 'Unknown error';
+  const low = String(raw).toLowerCase();
+  if (low.includes('mime') && low.includes('application/octet-stream')) {
+    return 'Upload failed: unsupported file type. Try JPG, PNG, MP3, or PDF.';
+  }
+  if (low.includes('bad request') || low.includes('400')) {
+    return 'Bad request. Please check your input and try again.';
+  }
+  if (low.includes('quota') || low.includes('limit')) {
+    return 'Request failed: quota or rate limit exceeded. Try again later.';
+  }
+  if (low.includes('server error') || low.includes('500')) {
+    return 'Server error. Please try again later.';
+  }
+  if (String(raw).length > 200) return String(raw).slice(0, 200) + '...';
+  return raw;
 }

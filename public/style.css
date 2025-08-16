@@ -148,3 +148,32 @@ input[type="file"] {
 .action-btn:hover {
   background-color: #1a4fa3;
 }
+
+/* Links inside chat messages: ensure good contrast and wrapping so anchors
+   don't visually overlap or overflow message bubbles. */
+.message a {
+  color: inherit; /* default to the message text color */
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1.2px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  display: inline; /* keep inline flow inside bubbles */
+}
+
+.message.bot a {
+  /* light yellow that contrasts on the purple bot bubble */
+  color: #fff59d;
+}
+
+.message.user a {
+  /* light blue for user bubble links */
+  color: #cfe9ff;
+}
+
+.message a:hover,
+.message a:focus {
+  opacity: 0.95;
+  text-decoration-color: rgba(255,255,255,0.9);
+}
